@@ -3,22 +3,26 @@ package com.changan.seatheater;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.net.Uri;
-import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
@@ -98,15 +102,37 @@ public class ChanganClimateController {
     private int fanAdjustGeneration = 0;
     private long tempAdjustLockUntilMs = 0L;
 
-    // Датчик присутствия переднего пассажира (557855997): срабатывание 1 раз за поездку
+    // Датчик присутствия переднего пассажира (557855997 или альтернативный HAL-датчик): срабатывание 1 раз за поездку
     private static final long PASSENGER_OCCUPANCY_HOLD_MS = 3500L;
+    public static final String PREF_ALT_OCC_PROP_ID = "alt_occ_prop_id";
+    public static final String PREF_ALT_OCC_AREA_ID = "alt_occ_area_id";
+    public static final String PREF_ALT_OCC_TRIGGER_VAL = "alt_occ_trigger_val";
+
     private long occupancyOneSinceMs = 0L;
     private boolean passengerAutoHeatDoneThisTrip = false;
+    private String diagPassengerSensor = "ожидание опроса...";
+    private volatile int customOccPropId = 0;
+    private volatile int customOccAreaId = 0;
+    private volatile int customOccTriggerVal = 1;
     private final Runnable passengerAutoHeatCheckRunnable = this::verifyPassengerOccupancyAutoHeat;
 
     // Сырые значения датчиков вольтажа сети (557845122 основной, 557903971 резервный)
     private Integer lastRawBattPrimary = null;
     private Integer lastRawBattBackup = null;
+    private String diagBattPrimary = "нет";
+    private String diagBattBackup = "нет";
+
+    // Подтверждённые AreaId из CarPropertyConfig
+    private volatile int windshieldHeatArea = ChanganVehicleProperties.AREA_VEHICLE_GLOBAL;
+    private volatile int[] battPrimaryAreas = new int[0];
+    private volatile int[] battBackupAreas = new int[0];
+    private volatile int[] passengerOccAreas = new int[0];
+    private volatile int[] buckleAreas = new int[0];
+    private volatile boolean propManagerConfigInspected = false;
+    private volatile boolean passengerOccInHalConfig = false;
+    private int windshieldWriteGen = 0;
+    private int rearLeftWriteGen = 0;
+    private int rearRightWriteGen = 0;
 
     // Кэш reflection-методов android.car.Car и CarPropertyValue
     private Method mCarConnect;
@@ -119,8 +145,96 @@ public class ChanganClimateController {
     private Method mValGetStatus;
     private Method mValGetValue;
 
+    public static final class HalPropertySnapshot {
+        public final int propId;
+        public final int areaId;
+        public final int status;
+        public final String valueStr;
+        public final Integer intVal;
+
+        public HalPropertySnapshot(int propId, int areaId, int status, String valueStr, Integer intVal) {
+            this.propId = propId;
+            this.areaId = areaId;
+            this.status = status;
+            this.valueStr = valueStr;
+            this.intVal = intVal;
+        }
+
+        public String key() {
+            return propId + ":" + areaId;
+        }
+    }
+
+    public interface SnapshotCallback {
+        void onSnapshotReady(List<HalPropertySnapshot> entries, String error);
+    }
+
     private ChanganClimateController(Context context) {
         this.appContext = context.getApplicationContext();
+        loadCustomOccPrefs();
+    }
+
+    private void loadCustomOccPrefs() {
+        SharedPreferences prefs = appContext.getSharedPreferences("seat_prefs", Context.MODE_PRIVATE);
+        customOccPropId = prefs.getInt(PREF_ALT_OCC_PROP_ID, 0);
+        customOccAreaId = prefs.getInt(PREF_ALT_OCC_AREA_ID, 0);
+        customOccTriggerVal = prefs.getInt(PREF_ALT_OCC_TRIGGER_VAL, 1);
+    }
+
+    public void setCustomPassengerSensor(int propId, int areaId, int triggerVal) {
+        SharedPreferences prefs = appContext.getSharedPreferences("seat_prefs", Context.MODE_PRIVATE);
+        prefs.edit()
+                .putInt(PREF_ALT_OCC_PROP_ID, propId)
+                .putInt(PREF_ALT_OCC_AREA_ID, areaId)
+                .putInt(PREF_ALT_OCC_TRIGGER_VAL, triggerVal)
+                .apply();
+        synchronized (lock) {
+            customOccPropId = propId;
+            customOccAreaId = areaId;
+            customOccTriggerVal = triggerVal;
+            state.frontPassengerOccupancy = null;
+            state.passengerTriggerMatched = false;
+            occupancyOneSinceMs = 0L;
+            passengerAutoHeatDoneThisTrip = false;
+            state.passengerAutoHeatTriggered = false;
+            diagPassengerSensor = "переключение датчика...";
+        }
+        mainHandler.removeCallbacks(passengerAutoHeatCheckRunnable);
+        ioExecutor.execute(() -> {
+            Object propMgr;
+            synchronized (lock) {
+                propMgr = propertyManagerObj;
+            }
+            if (propMgr != null && mPropRegisterCallback != null && propertyCallbackProxy != null && propId != 0) {
+                try {
+                    invokeUnwrapped(mPropRegisterCallback, propMgr, propertyCallbackProxy, propId, 0.0f);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (propMgr != null) {
+                readExtraSensorsFromPropertyManager(propMgr);
+            }
+            synchronized (lock) {
+                evaluatePassengerOccupancyLocked();
+            }
+            notifyAllListeners();
+        });
+    }
+
+    public boolean isCustomPassengerSensorActive() {
+        return customOccPropId != 0;
+    }
+
+    public int getCustomOccPropId() {
+        return customOccPropId;
+    }
+
+    public int getCustomOccAreaId() {
+        return customOccAreaId;
+    }
+
+    public int getCustomOccTriggerVal() {
+        return customOccTriggerVal;
     }
 
     public static ChanganClimateController getInstance(Context context) {
@@ -275,8 +389,8 @@ public class ChanganClimateController {
                                 state.lastEventLog = "Подписка на свойства Changan HVAC...";
                             }
                         }
+                        detectTempAreaIdFromPropertyManager(propMgr);
                         if (!hvacConnected) {
-                            detectTempAreaIdFromPropertyManager(propMgr);
                             notifyAllListeners();
                             registerAllPropertyCallbacks(propMgr);
                         } else if (!hvacCallbackOk) {
@@ -339,6 +453,23 @@ public class ChanganClimateController {
                 callbacksRegistered = false;
                 extraSensorsRegistered = false;
                 occupancyOneSinceMs = 0L;
+                propManagerConfigInspected = false;
+                passengerOccInHalConfig = false;
+                passengerOccAreas = new int[0];
+                buckleAreas = new int[0];
+                diagPassengerSensor = "нет связи с CarService";
+                lastRawBattPrimary = null;
+                lastRawBattBackup = null;
+                diagBattPrimary = "нет";
+                diagBattBackup = "нет";
+                state.frontPassengerOccupancy = null;
+                state.passengerTriggerMatched = false;
+                state.passengerSensorDiag = "";
+                state.buckleStatuses = new int[]{-1, -1, -1, -1, -1};
+                state.boardVoltage = null;
+                state.boardVoltageRaw = null;
+                state.boardVoltageSource = "";
+                state.boardVoltageDiag = "";
                 state.connectionStatus = ClimateState.ConnectionStatus.DISCONNECTED;
                 state.statusMessage = "CarService отключён";
             }
@@ -455,6 +586,14 @@ public class ChanganClimateController {
             callbacksRegistered = false;
             extraSensorsRegistered = false;
             occupancyOneSinceMs = 0L;
+            lastRawBattPrimary = null;
+            lastRawBattBackup = null;
+            diagBattPrimary = "нет";
+            diagBattBackup = "нет";
+            state.boardVoltage = null;
+            state.boardVoltageRaw = null;
+            state.boardVoltageSource = "";
+            state.boardVoltageDiag = "";
             state.connectionStatus = ClimateState.ConnectionStatus.DISCONNECTED;
             state.statusMessage = "CarService отключён";
         }
@@ -672,20 +811,7 @@ public class ChanganClimateController {
             Object rawList = invokeUnwrapped(mHvacGetPropertyList, hvacMgr);
             if (!(rawList instanceof List)) return 0;
             List<?> configs = (List<?>) rawList;
-            Method mGetPropId = null;
-            Method mGetAreaIds = null;
-            for (Object cfg : configs) {
-                if (cfg == null) continue;
-                if (mGetPropId == null) {
-                    mGetPropId = cfg.getClass().getMethod("getPropertyId");
-                    mGetAreaIds = cfg.getClass().getMethod("getAreaIds");
-                }
-                int propId = ((Number) mGetPropId.invoke(cfg)).intValue();
-                if (propId == ChanganVehicleProperties.HVAC_TEMPERATURE_SET) {
-                    int[] areas = (int[]) mGetAreaIds.invoke(cfg);
-                    chooseBestTempArea(areas);
-                }
-            }
+            inspectPropertyConfigs(configs);
             return configs.size();
         } catch (Throwable ignored) {
             return 0;
@@ -697,23 +823,53 @@ public class ChanganClimateController {
         try {
             Object rawList = invokeUnwrapped(mPropGetPropertyList, mgr);
             if (!(rawList instanceof List)) return;
-            List<?> configs = (List<?>) rawList;
-            Method mGetPropId = null;
-            Method mGetAreaIds = null;
-            for (Object cfg : configs) {
-                if (cfg == null) continue;
+            propManagerConfigInspected = true;
+            inspectPropertyConfigs((List<?>) rawList);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void inspectPropertyConfigs(List<?> configs) {
+        if (configs == null || configs.isEmpty()) return;
+        Method mGetPropId = null;
+        Method mGetAreaIds = null;
+        for (Object cfg : configs) {
+            if (cfg == null) continue;
+            try {
                 if (mGetPropId == null) {
                     mGetPropId = cfg.getClass().getMethod("getPropertyId");
                     mGetAreaIds = cfg.getClass().getMethod("getAreaIds");
                 }
                 int propId = ((Number) mGetPropId.invoke(cfg)).intValue();
+                int[] areas = (int[]) mGetAreaIds.invoke(cfg);
                 if (propId == ChanganVehicleProperties.HVAC_TEMPERATURE_SET) {
-                    int[] areas = (int[]) mGetAreaIds.invoke(cfg);
                     chooseBestTempArea(areas);
-                    break;
+                } else if (propId == ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM) {
+                    if (areas != null && areas.length > 0) {
+                        int chosen = areas[0];
+                        for (int a : areas) {
+                            if (a == ChanganVehicleProperties.AREA_VEHICLE_GLOBAL) {
+                                chosen = a;
+                                break;
+                            }
+                            if (a == ChanganVehicleProperties.AREA_GLOBAL) {
+                                chosen = a;
+                            }
+                        }
+                        windshieldHeatArea = chosen;
+                    }
+                } else if (propId == ChanganVehicleProperties.SENSOR_BODY_BATTERY_U_BATT_INFO) {
+                    battPrimaryAreas = areas != null ? areas : new int[0];
+                } else if (propId == ChanganVehicleProperties.SENSOR_TYPE_CAR_VOLTAGE_STATUS) {
+                    battBackupAreas = areas != null ? areas : new int[0];
+                } else if (propId == ChanganVehicleProperties.ID_IP_SRS_FRONT_PSG_OCCUPANCY) {
+                    passengerOccInHalConfig = true;
+                    passengerOccAreas = areas != null ? areas : new int[0];
+                } else if (propId == ChanganVehicleProperties.BODY_BUCKLE_SWITCH_STATUS) {
+                    buckleAreas = areas != null ? areas : new int[0];
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
     }
 
@@ -794,10 +950,17 @@ public class ChanganClimateController {
                 Log.d(TAG, "Skip extra callback " + propId + ": " + safeMsg(unwrapCause(t)));
             }
         }
+        if (customOccPropId != 0) {
+            try {
+                invokeUnwrapped(mPropRegisterCallback, mgr, propertyCallbackProxy, customOccPropId, 0.0f);
+            } catch (Throwable ignored) {
+            }
+        }
         synchronized (lock) {
             extraSensorsRegistered = true;
             if (ok > 0) {
-                state.lastEventLog = "CarHvac + CarProperty датчики (" + ok + "/3)";
+                state.lastEventLog = "CarHvac + CarProperty датчики ("
+                        + ok + "/" + ChanganVehicleProperties.EXTRA_CAR_PROPERTY_SENSORS.length + ")";
             }
         }
     }
@@ -808,6 +971,47 @@ public class ChanganClimateController {
 
     public void refreshLiveClimateState() {
         ioExecutor.execute(() -> readAllClimateProperties(false));
+    }
+
+    public void refreshPassengerSensorsOnly() {
+        ioExecutor.execute(() -> {
+            Object hvacMgr;
+            Object propMgr;
+            Object sensorMgr;
+            boolean needOutsideTemp;
+            synchronized (lock) {
+                hvacMgr = hvacManagerObj;
+                propMgr = propertyManagerObj;
+                sensorMgr = sensorManagerObj;
+                needOutsideTemp = (state.getEffectiveOutsideTemp() == null);
+            }
+            if (needOutsideTemp) {
+                if (hvacMgr != null) {
+                    readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_IN_OUT_TEMP, ChanganVehicleProperties.AREA_OUTSIDE, true, false);
+                } else if (propMgr != null && mPropGetProperty != null) {
+                    readPropSafe(propMgr, ChanganVehicleProperties.HVAC_IN_OUT_TEMP, ChanganVehicleProperties.AREA_OUTSIDE, true, false);
+                }
+            }
+            if (sensorMgr != null && mSensorGetLatestEvent != null) {
+                readLatestSensorSafe(sensorMgr, ChanganVehicleProperties.ID_OUTSIDE_AIR_TEMP);
+                readLatestSensorSafe(sensorMgr, 12);
+                readLatestSensorSafe(sensorMgr, ChanganVehicleProperties.ID_IP_SRS_FRONT_PSG_OCCUPANCY);
+            }
+            if (propMgr != null) {
+                readExtraSensorsFromPropertyManager(propMgr);
+            }
+            synchronized (lock) {
+                evaluatePassengerOccupancyLocked();
+            }
+            notifyAllListeners();
+        });
+    }
+
+    public void reevaluatePassengerAutoHeat() {
+        synchronized (lock) {
+            evaluatePassengerOccupancyLocked();
+        }
+        notifyAllListeners();
     }
 
     private void readAllClimateProperties(boolean fullInitial) {
@@ -856,13 +1060,17 @@ public class ChanganClimateController {
 
             readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_DEFROSTER, ChanganVehicleProperties.AREA_WINDSHIELD_FRONT, true, false);
             readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_DEFROSTER, ChanganVehicleProperties.AREA_WINDSHIELD_REAR, true, false);
-            readHvacIntWithFallback(hvacMgr, ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM,
-                    ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, ChanganVehicleProperties.AREA_GLOBAL, true, false);
+            boolean wshRead = readHvacIntWithFallback(hvacMgr, ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM,
+                    windshieldHeatArea,
+                    windshieldHeatArea == ChanganVehicleProperties.AREA_VEHICLE_GLOBAL
+                            ? ChanganVehicleProperties.AREA_GLOBAL
+                            : ChanganVehicleProperties.AREA_VEHICLE_GLOBAL,
+                    true, false);
             readHvacBooleanSafe(hvacMgr, ChanganVehicleProperties.HVAC_MAX_DEFROST_ON, ChanganVehicleProperties.AREA_ALL_HVAC, true, false);
             readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_DRIVER, true, false);
             readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_PASSENGER, true, false);
-            readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_REAR_LEFT, true, false);
-            readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_REAR_RIGHT, true, false);
+            boolean rlRead = readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_REAR_LEFT, true, false);
+            boolean rrRead = readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_REAR_RIGHT, true, false);
             readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_VENTILATION, ChanganVehicleProperties.AREA_DRIVER, true, false);
             readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_SEAT_VENTILATION, ChanganVehicleProperties.AREA_PASSENGER, true, false);
             readHvacIntSafe(hvacMgr, ChanganVehicleProperties.HVAC_STEERING_WHEEL_HEAT, ChanganVehicleProperties.AREA_GLOBAL, true, false);
@@ -871,14 +1079,29 @@ public class ChanganClimateController {
             readHvacIntWithFallback(hvacMgr, ChanganVehicleProperties.HVAC_AUTO_DEFOG_SWITCH,
                     ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, ChanganVehicleProperties.AREA_GLOBAL, true, false);
 
+            if (propMgr != null && mPropGetProperty != null) {
+                if (!wshRead) {
+                    readPropWithFallback(propMgr, ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM,
+                            windshieldHeatArea,
+                            windshieldHeatArea == ChanganVehicleProperties.AREA_VEHICLE_GLOBAL
+                                    ? ChanganVehicleProperties.AREA_GLOBAL
+                                    : ChanganVehicleProperties.AREA_VEHICLE_GLOBAL,
+                            true, false);
+                }
+                if (!rlRead) {
+                    readPropSafe(propMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_REAR_LEFT, true, false);
+                }
+                if (!rrRead) {
+                    readPropSafe(propMgr, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, ChanganVehicleProperties.AREA_REAR_RIGHT, true, false);
+                }
+            }
+
             readExtraSensorsFromPropertyManager(propMgr);
-            updateBoardVoltageFallbackIfNeeded();
             notifyAllListeners();
             return;
         }
 
         if (propMgr == null || mPropGetProperty == null) {
-            updateBoardVoltageFallbackIfNeeded();
             notifyAllListeners();
             return;
         }
@@ -924,24 +1147,236 @@ public class ChanganClimateController {
                 ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, ChanganVehicleProperties.AREA_GLOBAL, true, false);
 
         readExtraSensorsFromPropertyManager(propMgr);
-        updateBoardVoltageFallbackIfNeeded();
         notifyAllListeners();
     }
 
     private void readExtraSensorsFromPropertyManager(Object propMgr) {
-        if (propMgr == null || mPropGetProperty == null) return;
-        readPropWithFallback(propMgr, ChanganVehicleProperties.ID_IP_SRS_FRONT_PSG_OCCUPANCY,
-                ChanganVehicleProperties.AREA_GLOBAL, ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, true, false);
-        readPropWithFallback(propMgr, ChanganVehicleProperties.SENSOR_BODY_BATTERY_U_BATT_INFO,
-                ChanganVehicleProperties.AREA_GLOBAL, ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, true, false);
-        readPropWithFallback(propMgr, ChanganVehicleProperties.SENSOR_TYPE_CAR_VOLTAGE_STATUS,
-                ChanganVehicleProperties.AREA_GLOBAL, ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, true, false);
+        if (propMgr == null || mPropGetProperty == null) {
+            synchronized (lock) {
+                diagPassengerSensor = "нет CarPropertyManager";
+                evaluatePassengerOccupancyLocked();
+            }
+            return;
+        }
+        readPassengerOccupancyDetailed(propMgr);
+        readBuckleSwitchStatuses(propMgr);
+        if (customOccPropId != 0) {
+            readCustomPassengerSensor(propMgr);
+        }
+        synchronized (lock) {
+            evaluatePassengerOccupancyLocked();
+        }
+        readVoltageSensorFromPropertyManager(propMgr, ChanganVehicleProperties.SENSOR_BODY_BATTERY_U_BATT_INFO, true, battPrimaryAreas);
+        readVoltageSensorFromPropertyManager(propMgr, ChanganVehicleProperties.SENSOR_TYPE_CAR_VOLTAGE_STATUS, false, battBackupAreas);
     }
 
-    private void readHvacIntWithFallback(Object hvacMgr, int propId, int primaryArea, int fallbackArea, boolean fromPoll, boolean notify) {
-        if (!readHvacIntSafe(hvacMgr, propId, primaryArea, fromPoll, notify) && fallbackArea != primaryArea) {
-            readHvacIntSafe(hvacMgr, propId, fallbackArea, fromPoll, notify);
+    private void readPassengerOccupancyDetailed(Object propMgr) {
+        int[] candidates = buildOccAreaCandidates(passengerOccAreas);
+        String lastErr = null;
+        for (int areaId : candidates) {
+            try {
+                Object val = invokeUnwrapped(mPropGetProperty, propMgr,
+                        ChanganVehicleProperties.ID_IP_SRS_FRONT_PSG_OCCUPANCY, areaId);
+                if (val == null) {
+                    if (lastErr == null) lastErr = "null";
+                    continue;
+                }
+                int status = ((Number) mValGetStatus.invoke(val)).intValue();
+                Object raw = mValGetValue.invoke(val);
+                if (status == STATUS_AVAILABLE && raw != null) {
+                    int occ = asInt(raw, -1);
+                    synchronized (lock) {
+                        if (customOccPropId == 0) {
+                            state.frontPassengerOccupancy = (occ >= 0 && occ != 255) ? occ : null;
+                            diagPassengerSensor = "val=" + occ + " (area " + ChanganVehicleProperties.hex(areaId) + ")";
+                        }
+                    }
+                    return;
+                }
+                lastErr = "sts=" + status + (raw != null ? ", val=" + raw : "");
+            } catch (Throwable t) {
+                Throwable cause = unwrapCause(t);
+                if (cause instanceof SecurityException) {
+                    lastErr = "нет прав (Security)";
+                } else if (cause instanceof IllegalArgumentException) {
+                    lastErr = "не поддерживается HAL";
+                } else {
+                    lastErr = cause.getClass().getSimpleName();
+                }
+            }
         }
+
+        // Резервная попытка через CarSensorManager (если прошивка отдаёт 557855997 там)
+        Object sensorMgr;
+        synchronized (lock) {
+            sensorMgr = sensorManagerObj;
+        }
+        if (sensorMgr != null && mSensorGetLatestEvent != null) {
+            try {
+                Object evt = invokeUnwrapped(mSensorGetLatestEvent, sensorMgr,
+                        ChanganVehicleProperties.ID_IP_SRS_FRONT_PSG_OCCUPANCY);
+                if (evt != null && fSensorIntValues != null) {
+                    int[] ints = (int[]) fSensorIntValues.get(evt);
+                    if (ints != null && ints.length > 0) {
+                        synchronized (lock) {
+                            if (customOccPropId == 0) {
+                                state.frontPassengerOccupancy = (ints[0] >= 0 && ints[0] != 255) ? ints[0] : null;
+                                diagPassengerSensor = "CarSensor=" + ints[0];
+                            }
+                        }
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        synchronized (lock) {
+            if (customOccPropId == 0) {
+                state.frontPassengerOccupancy = null;
+                if (propManagerConfigInspected && !passengerOccInHalConfig) {
+                    diagPassengerSensor = "нет в HAL";
+                } else {
+                    diagPassengerSensor = lastErr != null ? lastErr : "нет ответа";
+                }
+            }
+        }
+    }
+
+    private void readCustomPassengerSensor(Object propMgr) {
+        int propId = customOccPropId;
+        int areaId = customOccAreaId;
+        if (propId == 0) return;
+        try {
+            Object val = invokeUnwrapped(mPropGetProperty, propMgr, propId, areaId);
+            if (val == null) {
+                synchronized (lock) {
+                    state.frontPassengerOccupancy = null;
+                    diagPassengerSensor = "null";
+                }
+                return;
+            }
+            int status = ((Number) mValGetStatus.invoke(val)).intValue();
+            Object raw = mValGetValue.invoke(val);
+            if (status == STATUS_AVAILABLE && raw != null) {
+                Integer parsed = extractFirstInt(raw);
+                int v = parsed != null ? parsed : asInt(raw, -1);
+                synchronized (lock) {
+                    state.frontPassengerOccupancy = v;
+                    diagPassengerSensor = "val=" + v + " (area " + areaId + ")";
+                }
+            } else {
+                synchronized (lock) {
+                    state.frontPassengerOccupancy = null;
+                    diagPassengerSensor = "sts=" + status;
+                }
+            }
+        } catch (Throwable t) {
+            Throwable cause = unwrapCause(t);
+            synchronized (lock) {
+                state.frontPassengerOccupancy = null;
+                diagPassengerSensor = cause.getClass().getSimpleName();
+            }
+        }
+    }
+
+    private void readBuckleSwitchStatuses(Object propMgr) {
+        int[] areas = (buckleAreas != null && buckleAreas.length > 0) ? buckleAreas : new int[]{0, 1, 2, 3, 4};
+        for (int areaId : areas) {
+            if (areaId < 0 || areaId >= 5) continue;
+            try {
+                Object val = invokeUnwrapped(mPropGetProperty, propMgr,
+                        ChanganVehicleProperties.BODY_BUCKLE_SWITCH_STATUS, areaId);
+                if (val == null) continue;
+                int status = ((Number) mValGetStatus.invoke(val)).intValue();
+                Object raw = mValGetValue.invoke(val);
+                if (status == STATUS_AVAILABLE && raw != null) {
+                    int bVal = asInt(raw, -1);
+                    synchronized (lock) {
+                        state.buckleStatuses[areaId] = bVal;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static int[] buildOccAreaCandidates(int[] configuredAreas) {
+        Set<Integer> set = new LinkedHashSet<>();
+        if (configuredAreas != null) {
+            for (int a : configuredAreas) set.add(a);
+        }
+        set.add(ChanganVehicleProperties.AREA_GLOBAL);
+        set.add(ChanganVehicleProperties.AREA_PASSENGER);
+        set.add(ChanganVehicleProperties.AREA_DRIVER);
+        set.add(ChanganVehicleProperties.AREA_VEHICLE_GLOBAL);
+        int[] out = new int[set.size()];
+        int i = 0;
+        for (Integer a : set) out[i++] = a;
+        return out;
+    }
+
+    private void readVoltageSensorFromPropertyManager(Object propMgr, int propId, boolean isPrimary, int[] configuredAreas) {
+        int[] candidates = buildGlobalAreaCandidates(configuredAreas);
+        String diag = "нет";
+        for (int areaId : candidates) {
+            try {
+                Object val = invokeUnwrapped(mPropGetProperty, propMgr, propId, areaId);
+                if (val == null) {
+                    diag = "null";
+                    continue;
+                }
+                int status = ((Number) mValGetStatus.invoke(val)).intValue();
+                Object raw = mValGetValue.invoke(val);
+                if (status == STATUS_AVAILABLE && raw instanceof Number) {
+                    int rawInt = asVoltageRawInt(raw);
+                    synchronized (lock) {
+                        handleVoltageRawLocked(isPrimary, rawInt);
+                    }
+                    return;
+                }
+                diag = "sts=" + status + (raw != null ? "/val=" + raw : "");
+            } catch (Throwable t) {
+                Throwable cause = unwrapCause(t);
+                if (cause instanceof SecurityException) {
+                    diag = "нет прав";
+                } else {
+                    diag = cause.getClass().getSimpleName();
+                }
+            }
+        }
+        synchronized (lock) {
+            if (isPrimary) {
+                diagBattPrimary = diag;
+            } else {
+                diagBattBackup = diag;
+            }
+            refreshVoltageDiagLocked();
+        }
+    }
+
+    private static int[] buildGlobalAreaCandidates(int[] configuredAreas) {
+        if (configuredAreas == null || configuredAreas.length == 0) {
+            return new int[]{ChanganVehicleProperties.AREA_GLOBAL, ChanganVehicleProperties.AREA_VEHICLE_GLOBAL};
+        }
+        int[] out = new int[configuredAreas.length + 2];
+        int idx = 0;
+        for (int a : configuredAreas) {
+            out[idx++] = a;
+        }
+        out[idx++] = ChanganVehicleProperties.AREA_GLOBAL;
+        out[idx] = ChanganVehicleProperties.AREA_VEHICLE_GLOBAL;
+        return out;
+    }
+
+    private boolean readHvacIntWithFallback(Object hvacMgr, int propId, int primaryArea, int fallbackArea, boolean fromPoll, boolean notify) {
+        if (readHvacIntSafe(hvacMgr, propId, primaryArea, fromPoll, notify)) {
+            return true;
+        }
+        if (fallbackArea != primaryArea) {
+            return readHvacIntSafe(hvacMgr, propId, fallbackArea, fromPoll, notify);
+        }
+        return false;
     }
 
     private boolean readHvacIntSafe(Object hvacMgr, int propId, int areaId, boolean fromPoll, boolean notify) {
@@ -999,16 +1434,16 @@ public class ChanganClimateController {
             if (type == ChanganVehicleProperties.SENSOR_BODY_BATTERY_U_BATT_INFO
                     || type == ChanganVehicleProperties.SENSOR_TYPE_CAR_VOLTAGE_STATUS) {
                 Integer rawInt = null;
-                if (fSensorIntValues != null) {
+                if (fSensorFloatValues != null) {
+                    float[] floats = (float[]) fSensorFloatValues.get(sensorEvent);
+                    if (floats != null && floats.length > 0 && floats[0] > 0.0f) {
+                        rawInt = asVoltageRawInt(floats[0]);
+                    }
+                }
+                if (rawInt == null && fSensorIntValues != null) {
                     int[] ints = (int[]) fSensorIntValues.get(sensorEvent);
                     if (ints != null && ints.length > 0) {
                         rawInt = ints[0];
-                    }
-                }
-                if (rawInt == null && fSensorFloatValues != null) {
-                    float[] floats = (float[]) fSensorFloatValues.get(sensorEvent);
-                    if (floats != null && floats.length > 0) {
-                        rawInt = Math.round(floats[0]);
                     }
                 }
                 if (rawInt != null) {
@@ -1018,7 +1453,6 @@ public class ChanganClimateController {
                                 rawInt
                         );
                     }
-                    updateBoardVoltageFallbackIfNeeded();
                     notifyAllListeners();
                 }
                 return;
@@ -1122,24 +1556,38 @@ public class ChanganClimateController {
                     break;
                 }
                 case ChanganVehicleProperties.ID_IP_SRS_FRONT_PSG_OCCUPANCY: {
-                    if (isAvailable) {
+                    if (isAvailable && raw != null) {
                         int occ = asInt(raw, -1);
-                        if (occ == 0 || occ == 1) {
-                            state.frontPassengerOccupancy = occ;
+                        if (customOccPropId == 0) {
+                            state.frontPassengerOccupancy = (occ >= 0 && occ != 255) ? occ : null;
+                            diagPassengerSensor = "val=" + occ + " (area " + ChanganVehicleProperties.hex(areaId) + ")";
                             evaluatePassengerOccupancyLocked();
                         }
                     }
                     break;
                 }
+                case ChanganVehicleProperties.BODY_BUCKLE_SWITCH_STATUS: {
+                    if (isAvailable && raw != null && areaId >= 0 && areaId < 5) {
+                        int bVal = asInt(raw, -1);
+                        state.buckleStatuses[areaId] = bVal;
+                        if (customOccPropId == ChanganVehicleProperties.BODY_BUCKLE_SWITCH_STATUS
+                                && areaId == customOccAreaId) {
+                            state.frontPassengerOccupancy = bVal;
+                            diagPassengerSensor = "val=" + bVal + " (area " + areaId + ")";
+                        }
+                        evaluatePassengerOccupancyLocked();
+                    }
+                    break;
+                }
                 case ChanganVehicleProperties.SENSOR_BODY_BATTERY_U_BATT_INFO: {
                     if (isAvailable && raw instanceof Number) {
-                        handleVoltageRawLocked(true, asInt(raw, -1));
+                        handleVoltageRawLocked(true, asVoltageRawInt(raw));
                     }
                     break;
                 }
                 case ChanganVehicleProperties.SENSOR_TYPE_CAR_VOLTAGE_STATUS: {
                     if (isAvailable && raw instanceof Number) {
-                        handleVoltageRawLocked(false, asInt(raw, -1));
+                        handleVoltageRawLocked(false, asVoltageRawInt(raw));
                     }
                     break;
                 }
@@ -1293,6 +1741,14 @@ public class ChanganClimateController {
                     if (isAvailable) state.autoDefogOn = (asInt(raw, 0) == 2);
                     break;
                 default:
+                    if (customOccPropId != 0 && propId == customOccPropId && areaId == customOccAreaId
+                            && isAvailable && raw != null) {
+                        Integer parsed = extractFirstInt(raw);
+                        int occ = parsed != null ? parsed : asInt(raw, -1);
+                        state.frontPassengerOccupancy = occ;
+                        diagPassengerSensor = "val=" + occ + " (area " + areaId + ")";
+                        evaluatePassengerOccupancyLocked();
+                    }
                     break;
             }
         }
@@ -1303,16 +1759,26 @@ public class ChanganClimateController {
 
     private void handleVoltageRawLocked(boolean isPrimary, int rawVal) {
         if (rawVal < 0) return;
+        int propId = isPrimary
+                ? ChanganVehicleProperties.SENSOR_BODY_BATTERY_U_BATT_INFO
+                : ChanganVehicleProperties.SENSOR_TYPE_CAR_VOLTAGE_STATUS;
+        Float decoded = ChanganVehicleProperties.decodeBoardVoltageForProperty(propId, rawVal);
+        String diagEntry = decoded != null ? ("raw=" + rawVal) : ("код=" + rawVal);
         if (isPrimary) {
             lastRawBattPrimary = rawVal;
+            diagBattPrimary = diagEntry;
         } else {
             lastRawBattBackup = rawVal;
+            diagBattBackup = diagEntry;
         }
+
         Float primaryVolts = lastRawBattPrimary != null
-                ? ChanganVehicleProperties.decodeBoardVoltage(lastRawBattPrimary)
+                ? ChanganVehicleProperties.decodeBoardVoltageForProperty(
+                        ChanganVehicleProperties.SENSOR_BODY_BATTERY_U_BATT_INFO, lastRawBattPrimary)
                 : null;
         Float backupVolts = lastRawBattBackup != null
-                ? ChanganVehicleProperties.decodeBoardVoltage(lastRawBattBackup)
+                ? ChanganVehicleProperties.decodeBoardVoltageForProperty(
+                        ChanganVehicleProperties.SENSOR_TYPE_CAR_VOLTAGE_STATUS, lastRawBattBackup)
                 : null;
 
         if (primaryVolts != null) {
@@ -1324,50 +1790,55 @@ public class ChanganClimateController {
             state.boardVoltageRaw = lastRawBattBackup;
             state.boardVoltageSource = "557903971";
         } else {
+            state.boardVoltage = null;
             state.boardVoltageRaw = lastRawBattPrimary != null ? lastRawBattPrimary : lastRawBattBackup;
-            if ("557845122".equals(state.boardVoltageSource) || "557903971".equals(state.boardVoltageSource)) {
-                state.boardVoltage = null;
-                state.boardVoltageSource = "";
-            }
+            state.boardVoltageSource = "";
         }
+        refreshVoltageDiagLocked();
     }
 
-    private void updateBoardVoltageFallbackIfNeeded() {
-        synchronized (lock) {
-            if (state.boardVoltage != null && !"Android Battery".equals(state.boardVoltageSource)) {
-                return;
-            }
-        }
-        try {
-            Intent battIntent = appContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (battIntent != null) {
-                int mv = battIntent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1);
-                Float volts = ChanganVehicleProperties.decodeBoardVoltage(mv);
-                if (volts != null) {
-                    synchronized (lock) {
-                        if (state.boardVoltage == null || "Android Battery".equals(state.boardVoltageSource)) {
-                            state.boardVoltage = volts;
-                            if (state.boardVoltageRaw == null || state.boardVoltageRaw <= 0) {
-                                state.boardVoltageRaw = mv;
-                            }
-                            state.boardVoltageSource = "Android Battery";
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
+    private void refreshVoltageDiagLocked() {
+        state.boardVoltageDiag = "0a82:" + diagBattPrimary + " | f063:" + diagBattBackup;
     }
 
     private void evaluatePassengerOccupancyLocked() {
+        int customProp = customOccPropId;
+        int triggerVal = (customProp != 0) ? customOccTriggerVal : 1;
+        String sensorLabel = (customProp != 0)
+                ? (ChanganVehicleProperties.hex(customProp) + "[" + customOccAreaId + "]")
+                : "557855997";
+
+        SharedPreferences prefs = appContext.getSharedPreferences("seat_prefs", Context.MODE_PRIVATE);
+        boolean autoStart = prefs.getBoolean("auto_start", false);
+        Float outside = state.getEffectiveOutsideTemp();
+        int threshold = prefs.getInt("temp_threshold", 5);
+        int targetLevel = clamp(prefs.getInt("auto_start_level", 3), 1, 3);
+
+        Integer occ = state.frontPassengerOccupancy;
+        String beltStr = formatBuckleSummaryLocked();
+        boolean matched = (occ != null && occ == triggerVal);
+        state.passengerTriggerMatched = matched;
+
         if (passengerAutoHeatDoneThisTrip) {
             occupancyOneSinceMs = 0L;
+            state.passengerSensorDiag = sensorLabel + "=" + (occ != null ? occ : diagPassengerSensor)
+                    + " · уже сработал в поездке" + beltStr;
             return;
         }
-        Integer occ = state.frontPassengerOccupancy;
-        if (occ == null || occ != 1) {
+
+        if (!matched) {
             occupancyOneSinceMs = 0L;
             mainHandler.removeCallbacks(passengerAutoHeatCheckRunnable);
+            String reason;
+            if (occ == null) {
+                reason = diagPassengerSensor;
+            } else if (!autoStart) {
+                reason = "автозапуск ВЫКЛ";
+            } else {
+                reason = "свободно (ждём " + triggerVal + ")";
+            }
+            state.passengerSensorDiag = sensorLabel + ": " + (occ != null ? occ : "--")
+                    + " (" + reason + ")" + beltStr;
             return;
         }
 
@@ -1376,33 +1847,70 @@ public class ChanganClimateController {
             occupancyOneSinceMs = nowElapsed;
             mainHandler.removeCallbacks(passengerAutoHeatCheckRunnable);
             mainHandler.postDelayed(passengerAutoHeatCheckRunnable, PASSENGER_OCCUPANCY_HOLD_MS + 100L);
+        }
+
+        long elapsed = nowElapsed - occupancyOneSinceMs;
+        if (elapsed < PASSENGER_OCCUPANCY_HOLD_MS) {
+            String extra = !autoStart ? " · автозапуск ВЫКЛ" : "";
+            state.passengerSensorDiag = sensorLabel + "=" + occ
+                    + String.format(Locale.US, " · удержание %.1f/3.5с", elapsed / 1000.0f)
+                    + extra + beltStr;
             return;
         }
 
-        if (nowElapsed - occupancyOneSinceMs < PASSENGER_OCCUPANCY_HOLD_MS) {
+        if (!autoStart) {
+            state.passengerSensorDiag = sensorLabel + "=" + occ
+                    + " · СТОП: автозапуск в настройках ВЫКЛ" + beltStr;
+            return;
+        }
+        if (outside == null) {
+            state.passengerSensorDiag = sensorLabel + "=" + occ
+                    + " · СТОП: нет темп. улицы" + beltStr;
+            return;
+        }
+        if (outside > threshold) {
+            state.passengerSensorDiag = sensorLabel + "=" + occ
+                    + " · СТОП: улица " + ChanganVehicleProperties.formatSensorTemp(outside)
+                    + " > порога " + threshold + "°C" + beltStr;
             return;
         }
 
-        SharedPreferences prefs = appContext.getSharedPreferences("seat_prefs", Context.MODE_PRIVATE);
-        if (!prefs.getBoolean("auto_start", false)) {
-            return;
-        }
-        Float outside = state.getEffectiveOutsideTemp();
-        int threshold = prefs.getInt("temp_threshold", 5);
-        if (outside == null || outside > threshold) {
-            return;
-        }
-
-        int targetLevel = clamp(prefs.getInt("auto_start_level", 3), 1, 3);
         passengerAutoHeatDoneThisTrip = true;
         state.passengerAutoHeatTriggered = true;
-        state.lastEventLog = "Автоподогрев пассажира (557855997=1 > 3.5с): уровень " + targetLevel;
+        state.passengerSensorDiag = sensorLabel + "=" + occ
+                + " · автоподогрев ВКЛ (ур. " + targetLevel + ")" + beltStr;
+        state.lastEventLog = "Автоподогрев пассажира (" + sensorLabel + "=" + occ + " > 3.5с): уровень " + targetLevel;
 
         mainHandler.removeCallbacks(passengerAutoHeatCheckRunnable);
         mainHandler.post(() -> {
             prefs.edit().putInt("passenger_level", targetLevel).apply();
-            setSeatHeat(ChanganVehicleProperties.AREA_PASSENGER, targetLevel);
+            if (state.connectionStatus == ClimateState.ConnectionStatus.CONNECTED) {
+                setSeatHeat(ChanganVehicleProperties.AREA_PASSENGER, targetLevel);
+            } else {
+                SeatAccessibilityService svc = SeatAccessibilityService.getInstance();
+                if (svc != null) {
+                    int taps = MainActivity.computeTaps(0, targetLevel, true);
+                    if (taps > 0) {
+                        svc.triggerSeatHeat(SeatAccessibilityService.ZONE_PASSENGER, 0, taps, true);
+                    }
+                }
+            }
         });
+    }
+
+    private String formatBuckleSummaryLocked() {
+        StringBuilder sb = new StringBuilder();
+        boolean any = false;
+        for (int i = 0; i < state.buckleStatuses.length; i++) {
+            int v = state.buckleStatuses[i];
+            if (v >= 0) {
+                if (any) sb.append(' ');
+                sb.append(i).append(':').append(v);
+                any = true;
+            }
+        }
+        if (!any) return "";
+        return " · ремни[" + sb + "]";
     }
 
     private void verifyPassengerOccupancyAutoHeat() {
@@ -1410,6 +1918,139 @@ public class ChanganClimateController {
             evaluatePassengerOccupancyLocked();
         }
         notifyAllListeners();
+    }
+
+    public void captureHalSnapshot(SnapshotCallback callback) {
+        if (callback == null) return;
+        ioExecutor.execute(() -> {
+            Object propMgr;
+            Object hvacMgr;
+            synchronized (lock) {
+                propMgr = propertyManagerObj;
+                hvacMgr = hvacManagerObj;
+            }
+            if (propMgr == null || mPropGetPropertyList == null || mPropGetProperty == null) {
+                String err = (hvacMgr != null)
+                        ? "CarPropertyManager не подключён (доступен только HVAC)"
+                        : "CarPropertyManager недоступен (нет прав или стенд)";
+                mainHandler.post(() -> callback.onSnapshotReady(Collections.emptyList(), err));
+                return;
+            }
+            try {
+                Object rawList = invokeUnwrapped(mPropGetPropertyList, propMgr);
+                if (!(rawList instanceof List)) {
+                    mainHandler.post(() -> callback.onSnapshotReady(Collections.emptyList(), "getPropertyList вернул пусто"));
+                    return;
+                }
+                List<?> configs = (List<?>) rawList;
+                List<HalPropertySnapshot> result = new ArrayList<>();
+                Method mGetPropId = null;
+                Method mGetAreaIds = null;
+                for (Object cfg : configs) {
+                    if (cfg == null) continue;
+                    try {
+                        if (mGetPropId == null) {
+                            mGetPropId = cfg.getClass().getMethod("getPropertyId");
+                            mGetAreaIds = cfg.getClass().getMethod("getAreaIds");
+                        }
+                        int propId = ((Number) mGetPropId.invoke(cfg)).intValue();
+                        int[] areas = (int[]) mGetAreaIds.invoke(cfg);
+                        if (areas == null || areas.length == 0) {
+                            areas = new int[]{0};
+                        }
+                        for (int areaId : areas) {
+                            try {
+                                Object val = invokeUnwrapped(mPropGetProperty, propMgr, propId, areaId);
+                                if (val == null) continue;
+                                int status = ((Number) mValGetStatus.invoke(val)).intValue();
+                                Object raw = mValGetValue.invoke(val);
+                                String valStr = formatHalRawValue(raw);
+                                Integer intVal = extractFirstInt(raw);
+                                result.add(new HalPropertySnapshot(propId, areaId, status, valStr, intVal));
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                Collections.sort(result, new Comparator<HalPropertySnapshot>() {
+                    @Override
+                    public int compare(HalPropertySnapshot a, HalPropertySnapshot b) {
+                        int c = Integer.compare(a.propId, b.propId);
+                        return c != 0 ? c : Integer.compare(a.areaId, b.areaId);
+                    }
+                });
+                mainHandler.post(() -> callback.onSnapshotReady(result, null));
+            } catch (Throwable t) {
+                String msg = safeMsg(unwrapCause(t));
+                mainHandler.post(() -> callback.onSnapshotReady(Collections.emptyList(), msg));
+            }
+        });
+    }
+
+    public String getPassengerDiagnosticsSummary() {
+        SharedPreferences prefs = appContext.getSharedPreferences("seat_prefs", Context.MODE_PRIVATE);
+        boolean autoStart = prefs.getBoolean("auto_start", false);
+        int threshold = prefs.getInt("temp_threshold", 5);
+        int autoLvl = clamp(prefs.getInt("auto_start_level", 3), 1, 3);
+        synchronized (lock) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("CarService: ").append(state.connectionStatus)
+                    .append(" (CarProperty=").append(propertyManagerObj != null ? "OK" : "НЕТ")
+                    .append(", CarSensor=").append(sensorManagerObj != null ? "OK" : "НЕТ").append(")\n");
+            sb.append("557855997 (0x214034fd) в списке HAL: ").append(passengerOccInHalConfig ? "ДА" : "НЕТ")
+                    .append(" · статус: ").append(diagPassengerSensor).append("\n");
+            if (customOccPropId != 0) {
+                sb.append("Назначен свой датчик: ")
+                        .append(ChanganVehicleProperties.hex(customOccPropId))
+                        .append(" (").append(customOccPropId & 0xFFFFFFFFL).append(")")
+                        .append(" Area=").append(customOccAreaId)
+                        .append(" Ждём=").append(customOccTriggerVal).append("\n");
+            }
+            sb.append("Ремни 0x29403429 (Area 0..4):");
+            for (int i = 0; i < state.buckleStatuses.length; i++) {
+                sb.append(" [").append(i).append("]=")
+                        .append(state.buckleStatuses[i] >= 0 ? state.buckleStatuses[i] : "--");
+            }
+            sb.append("\nУсловия: автозапуск=").append(autoStart ? "ВКЛ" : "ВЫКЛ")
+                    .append(", улица=").append(ChanganVehicleProperties.formatSensorTemp(state.getEffectiveOutsideTemp()))
+                    .append(", порог ≤ ").append(threshold).append("°C")
+                    .append(", уровень=").append(autoLvl);
+            if (passengerAutoHeatDoneThisTrip) {
+                sb.append(" (сработал в поездке)");
+            }
+            return sb.toString();
+        }
+    }
+
+    private static String formatHalRawValue(Object raw) {
+        if (raw == null) return "null";
+        if (raw instanceof Number || raw instanceof Boolean || raw instanceof String) {
+            return String.valueOf(raw);
+        }
+        if (raw.getClass().isArray()) {
+            int len = Array.getLength(raw);
+            int max = Math.min(len, 64);
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < max; i++) {
+                if (i > 0) sb.append(",");
+                sb.append(Array.get(raw, i));
+            }
+            if (len > max) sb.append(",…(").append(len).append(")");
+            sb.append("]");
+            return sb.toString();
+        }
+        return String.valueOf(raw);
+    }
+
+    private static Integer extractFirstInt(Object raw) {
+        if (raw instanceof Number) return ((Number) raw).intValue();
+        if (raw instanceof Boolean) return ((Boolean) raw) ? 1 : 0;
+        if (raw != null && raw.getClass().isArray() && Array.getLength(raw) > 0) {
+            Object first = Array.get(raw, 0);
+            if (first instanceof Number) return ((Number) first).intValue();
+        }
+        return null;
     }
 
     public void setPower(boolean on) {
@@ -1648,13 +2289,24 @@ public class ChanganClimateController {
     }
 
     public void setFrontWindshieldHeat(boolean on) {
+        final int gen;
+        final int primaryArea;
+        final int altArea;
+        synchronized (lock) {
+            gen = ++windshieldWriteGen;
+            primaryArea = windshieldHeatArea;
+            altArea = (primaryArea == ChanganVehicleProperties.AREA_VEHICLE_GLOBAL)
+                    ? ChanganVehicleProperties.AREA_GLOBAL
+                    : ChanganVehicleProperties.AREA_VEHICLE_GLOBAL;
+        }
+        int targetVal = on ? 1 : 2;
         sendInt(
                 ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM,
-                ChanganVehicleProperties.AREA_VEHICLE_GLOBAL,
-                on ? 1 : 2,
+                primaryArea,
+                targetVal,
                 () -> state.windshieldHeatOn = on
         );
-        scheduleVerifyGlobalInt(ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, 260L);
+        scheduleVerifyAndRetryWindshield(gen, on, primaryArea, altArea);
     }
 
     public void setRearDefrost(boolean on) {
@@ -1690,22 +2342,58 @@ public class ChanganClimateController {
         }), delayMs);
     }
 
-    private void scheduleVerifyGlobalInt(int propId, long delayMs) {
+    private void scheduleVerifyAndRetryWindshield(int gen, boolean targetOn, int primaryArea, int altArea) {
+        final int targetVal = targetOn ? 1 : 2;
         mainHandler.postDelayed(() -> ioExecutor.execute(() -> {
-            Object hvacMgr;
-            Object propMgr;
             synchronized (lock) {
-                hvacMgr = hvacManagerObj;
-                propMgr = propertyManagerObj;
+                if (gen != windshieldWriteGen) return;
             }
-            if (hvacMgr != null) {
-                readHvacIntWithFallback(hvacMgr, propId,
-                        ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, ChanganVehicleProperties.AREA_GLOBAL, true, true);
-            } else if (propMgr != null) {
-                readPropWithFallback(propMgr, propId,
-                        ChanganVehicleProperties.AREA_VEHICLE_GLOBAL, ChanganVehicleProperties.AREA_GLOBAL, true, true);
+            PropReadResult r1 = readIntDetailedSync(ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, primaryArea);
+            PropReadResult r2 = readIntDetailedSync(ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, altArea);
+            if ((r1.hasAvailableInt() && r1.intVal == targetVal) || (r2.hasAvailableInt() && r2.intVal == targetVal)) {
+                int confirmedArea = (r2.hasAvailableInt() && r2.intVal == targetVal) ? altArea : primaryArea;
+                synchronized (lock) {
+                    if (gen != windshieldWriteGen) return;
+                    windshieldHeatArea = confirmedArea;
+                    state.windshieldHeatOn = targetOn;
+                    state.lastEventLog = "Подогрев лоб.: " + (targetOn ? "ВКЛ" : "ВЫКЛ")
+                            + " (подтв. Area " + ChanganVehicleProperties.hex(confirmedArea) + ")";
+                }
+                notifyAllListeners();
+                return;
             }
-        }), delayMs);
+
+            // Повтор через CarPropertyManager (напрямую, минуя фильтр CarHvacManager) и альтернативный AreaId
+            tryWriteIntDirect(false, ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, primaryArea, targetVal);
+            tryWriteIntDirect(true, ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, altArea, targetVal);
+            tryWriteIntDirect(false, ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, altArea, targetVal);
+
+            mainHandler.postDelayed(() -> ioExecutor.execute(() -> {
+                synchronized (lock) {
+                    if (gen != windshieldWriteGen) return;
+                }
+                PropReadResult f1 = readIntDetailedSync(ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, primaryArea);
+                PropReadResult f2 = readIntDetailedSync(ChanganVehicleProperties.HVAC_FRONT_WINDSHIELD_WARM, altArea);
+                PropReadResult best = f1.hasAvailableInt() ? f1 : (f2.hasAvailableInt() ? f2 : (f1.found ? f1 : f2));
+                boolean confirmed = (f1.hasAvailableInt() && f1.intVal == targetVal)
+                        || (f2.hasAvailableInt() && f2.intVal == targetVal);
+                int confirmedArea = (f2.hasAvailableInt() && f2.intVal == targetVal) ? altArea : primaryArea;
+
+                synchronized (lock) {
+                    if (gen != windshieldWriteGen) return;
+                    if (confirmed) {
+                        windshieldHeatArea = confirmedArea;
+                        state.windshieldHeatOn = targetOn;
+                        state.lastEventLog = "Подогрев лоб.: " + (targetOn ? "ВКЛ" : "ВЫКЛ")
+                                + " (подтв. Area " + ChanganVehicleProperties.hex(confirmedArea) + ")";
+                    } else {
+                        state.windshieldHeatOn = best.hasAvailableInt() && best.intVal == 1;
+                        state.lastEventLog = "Подогрев лоб. (0x21403456) не принят ECU: " + best.describe();
+                    }
+                }
+                notifyAllListeners();
+            }), 340L);
+        }), 280L);
     }
 
     private void readSingleIntFromHal(int propId, int areaId) {
@@ -1726,6 +2414,16 @@ public class ChanganClimateController {
         int maxLevel = (areaId == ChanganVehicleProperties.AREA_REAR_LEFT
                 || areaId == ChanganVehicleProperties.AREA_REAR_RIGHT) ? 2 : 3;
         int clamped = clamp(level, 0, maxLevel);
+        final int gen;
+        synchronized (lock) {
+            if (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) {
+                gen = ++rearLeftWriteGen;
+            } else if (areaId == ChanganVehicleProperties.AREA_REAR_RIGHT) {
+                gen = ++rearRightWriteGen;
+            } else {
+                gen = 0;
+            }
+        }
         sendInt(ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, areaId, clamped, () -> {
             if (areaId == ChanganVehicleProperties.AREA_DRIVER) {
                 state.driverSeatHeat = clamped;
@@ -1737,7 +2435,11 @@ public class ChanganClimateController {
                 state.rearRightSeatHeat = clamped;
             }
         });
-        scheduleVerifySeatHeat(areaId, 260L);
+        if (areaId == ChanganVehicleProperties.AREA_REAR_LEFT || areaId == ChanganVehicleProperties.AREA_REAR_RIGHT) {
+            scheduleVerifyAndRetryRearSeat(areaId, clamped, gen);
+        } else {
+            scheduleVerifySeatHeat(areaId, 260L);
+        }
     }
 
     public void turnOffAllSeats() {
@@ -1752,6 +2454,61 @@ public class ChanganClimateController {
             readSingleIntFromHal(ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, areaId);
             notifyAllListeners();
         }), delayMs);
+    }
+
+    private void scheduleVerifyAndRetryRearSeat(int areaId, int targetLevel, int gen) {
+        final String side = (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) ? "лев." : "прав.";
+        mainHandler.postDelayed(() -> ioExecutor.execute(() -> {
+            synchronized (lock) {
+                int activeGen = (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) ? rearLeftWriteGen : rearRightWriteGen;
+                if (gen != activeGen) return;
+            }
+            PropReadResult r = readIntDetailedSync(ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, areaId);
+            if (r.hasAvailableInt() && r.intVal == targetLevel) {
+                synchronized (lock) {
+                    if (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) {
+                        state.rearLeftSeatHeat = targetLevel;
+                    } else {
+                        state.rearRightSeatHeat = targetLevel;
+                    }
+                    state.lastEventLog = "Зад. " + side + " сиденье: ур. " + targetLevel + " (подтв.)";
+                }
+                notifyAllListeners();
+                return;
+            }
+
+            // Повтор напрямую через CarPropertyManager
+            tryWriteIntDirect(false, ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, areaId, targetLevel);
+
+            mainHandler.postDelayed(() -> ioExecutor.execute(() -> {
+                synchronized (lock) {
+                    int activeGen = (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) ? rearLeftWriteGen : rearRightWriteGen;
+                    if (gen != activeGen) return;
+                }
+                PropReadResult finalRes = readIntDetailedSync(ChanganVehicleProperties.HVAC_SEAT_TEMPERATURE, areaId);
+                synchronized (lock) {
+                    int activeGen = (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) ? rearLeftWriteGen : rearRightWriteGen;
+                    if (gen != activeGen) return;
+                    if (finalRes.hasAvailableInt() && finalRes.intVal == targetLevel) {
+                        if (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) {
+                            state.rearLeftSeatHeat = targetLevel;
+                        } else {
+                            state.rearRightSeatHeat = targetLevel;
+                        }
+                        state.lastEventLog = "Зад. " + side + " сиденье: ур. " + targetLevel + " (подтв. Prop)";
+                    } else {
+                        int actual = finalRes.hasAvailableInt() ? clamp(finalRes.intVal, 0, 2) : 0;
+                        if (areaId == ChanganVehicleProperties.AREA_REAR_LEFT) {
+                            state.rearLeftSeatHeat = actual;
+                        } else {
+                            state.rearRightSeatHeat = actual;
+                        }
+                        state.lastEventLog = "Зад. " + side + " [Area " + areaId + "] не принят ECU: " + finalRes.describe();
+                    }
+                }
+                notifyAllListeners();
+            }), 320L);
+        }), 280L);
     }
 
     public void setSeatVent(int areaId, int level) {
@@ -1796,36 +2553,144 @@ public class ChanganClimateController {
         notifyAllListeners();
 
         ioExecutor.execute(() -> {
-            Object mgr;
-            Method setter;
+            Object hvacMgr;
+            Method hvacSet;
+            Object propMgr;
+            Method propSet;
+            boolean sessionActive;
             synchronized (lock) {
-                if (hvacManagerObj != null && mHvacSetInt != null) {
-                    mgr = hvacManagerObj;
-                    setter = mHvacSetInt;
-                } else {
-                    mgr = propertyManagerObj;
-                    setter = mPropSetIntProperty;
-                }
+                hvacMgr = hvacManagerObj;
+                hvacSet = mHvacSetInt;
+                propMgr = propertyManagerObj;
+                propSet = mPropSetIntProperty;
+                sessionActive = (hvacMgr != null || propMgr != null) && state.canSensorsActive;
             }
-            if (mgr == null || setter == null) return;
-            try {
-                invokeUnwrapped(setter, mgr, propId, areaId, value);
-            } catch (Throwable t) {
-                Throwable cause = unwrapCause(t);
-                if (cause instanceof SecurityException) {
-                    handleSecurityException("setIntProperty " + ChanganVehicleProperties.hex(propId), (SecurityException) cause);
+
+            Throwable primaryError = null;
+            if (hvacMgr != null && hvacSet != null) {
+                try {
+                    invokeUnwrapped(hvacSet, hvacMgr, propId, areaId, value);
                     return;
-                }
-                if (areaId == ChanganVehicleProperties.AREA_VEHICLE_GLOBAL) {
-                    try {
-                        invokeUnwrapped(setter, mgr, propId, ChanganVehicleProperties.AREA_GLOBAL, value);
-                        return;
-                    } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    primaryError = unwrapCause(t);
+                    if (areaId == ChanganVehicleProperties.AREA_VEHICLE_GLOBAL) {
+                        try {
+                            invokeUnwrapped(hvacSet, hvacMgr, propId, ChanganVehicleProperties.AREA_GLOBAL, value);
+                            return;
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
-                recordWriteError(propId, areaId, cause);
+            }
+
+            if (propMgr != null && propSet != null) {
+                try {
+                    invokeUnwrapped(propSet, propMgr, propId, areaId, value);
+                    return;
+                } catch (Throwable t2) {
+                    Throwable cause2 = unwrapCause(t2);
+                    if (areaId == ChanganVehicleProperties.AREA_VEHICLE_GLOBAL) {
+                        try {
+                            invokeUnwrapped(propSet, propMgr, propId, ChanganVehicleProperties.AREA_GLOBAL, value);
+                            return;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (primaryError == null) {
+                        primaryError = cause2;
+                    }
+                }
+            }
+
+            if (primaryError instanceof SecurityException) {
+                if (!sessionActive) {
+                    handleSecurityException("setIntProperty " + ChanganVehicleProperties.hex(propId), (SecurityException) primaryError);
+                } else {
+                    recordWriteError(propId, areaId, primaryError);
+                }
+            } else if (primaryError != null) {
+                recordWriteError(propId, areaId, primaryError);
             }
         });
+    }
+
+    private void tryWriteIntDirect(boolean useHvac, int propId, int areaId, int value) {
+        Object mgr;
+        Method setter;
+        synchronized (lock) {
+            if (useHvac) {
+                mgr = hvacManagerObj;
+                setter = mHvacSetInt;
+            } else {
+                mgr = propertyManagerObj;
+                setter = mPropSetIntProperty;
+            }
+        }
+        if (mgr == null || setter == null) return;
+        try {
+            invokeUnwrapped(setter, mgr, propId, areaId, value);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private PropReadResult readIntDetailedSync(int propId, int areaId) {
+        Object propMgr;
+        Object hvacMgr;
+        synchronized (lock) {
+            propMgr = propertyManagerObj;
+            hvacMgr = hvacManagerObj;
+        }
+        if (propMgr != null && mPropGetProperty != null) {
+            try {
+                Object val = invokeUnwrapped(mPropGetProperty, propMgr, propId, areaId);
+                if (val != null) {
+                    int status = ((Number) mValGetStatus.invoke(val)).intValue();
+                    Object raw = mValGetValue.invoke(val);
+                    Integer intVal = (raw instanceof Number) ? ((Number) raw).intValue() : null;
+                    return new PropReadResult(true, status, intVal, null);
+                }
+            } catch (Throwable t) {
+                Throwable cause = unwrapCause(t);
+                if (hvacMgr == null || mHvacGetInt == null) {
+                    return new PropReadResult(false, -1, null, safeMsg(cause));
+                }
+            }
+        }
+        if (hvacMgr != null && mHvacGetInt != null) {
+            try {
+                Object raw = invokeUnwrapped(mHvacGetInt, hvacMgr, propId, areaId);
+                if (raw instanceof Number) {
+                    return new PropReadResult(true, STATUS_AVAILABLE, ((Number) raw).intValue(), null);
+                }
+            } catch (Throwable t) {
+                return new PropReadResult(false, -1, null, safeMsg(unwrapCause(t)));
+            }
+        }
+        return new PropReadResult(false, -1, null, "null");
+    }
+
+    private static final class PropReadResult {
+        final boolean found;
+        final int status;
+        final Integer intVal;
+        final String error;
+
+        PropReadResult(boolean found, int status, Integer intVal, String error) {
+            this.found = found;
+            this.status = status;
+            this.intVal = intVal;
+            this.error = error;
+        }
+
+        boolean hasAvailableInt() {
+            return found && status == STATUS_AVAILABLE && intVal != null;
+        }
+
+        String describe() {
+            if (error != null && !error.isEmpty()) return error;
+            if (!found) return "нет ответа";
+            return "val=" + (intVal != null ? intVal : "null") + ", sts=" + status;
+        }
     }
 
     private void sendFloat(int propId, int areaId, float value, Runnable optimisticUpdate) {
@@ -2073,6 +2938,20 @@ public class ChanganClimateController {
         if (raw instanceof Number) return ((Number) raw).intValue();
         if (raw instanceof Boolean) return ((Boolean) raw) ? 1 : 0;
         return fallback;
+    }
+
+    private static int asVoltageRawInt(Object raw) {
+        if (raw instanceof Float || raw instanceof Double) {
+            float fv = ((Number) raw).floatValue();
+            if (fv >= 7.5f && fv <= 32.0f) {
+                return Math.round(fv * 10.0f);
+            }
+            return Math.round(fv);
+        }
+        if (raw instanceof Number) {
+            return ((Number) raw).intValue();
+        }
+        return -1;
     }
 
     private static boolean asBoolean(Object raw, boolean fallback) {

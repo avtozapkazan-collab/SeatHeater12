@@ -91,6 +91,17 @@ public class SeatAccessibilityService extends AccessibilityService {
         triggerSeatControl(true, zone, tapsDriver, tapsPassenger, returnBack);
     }
 
+    public void triggerRearSeatHeat(final boolean isLeft, final int taps, final boolean returnBack) {
+        if (taps <= 0) return;
+        handler.removeCallbacksAndMessages(null);
+        lastActionLog = "Запуск штатного климата (задний ряд)...";
+        if (!launchClimateApp()) {
+            lastActionLog = "Не удалось открыть штатный климат";
+            return;
+        }
+        handler.postDelayed(() -> ensureSeatsTabAndTapRear(isLeft, taps, returnBack, 0), 550L);
+    }
+
     private void triggerSeatControl(final boolean isVent, final int zone, final int tapsDriver, final int tapsPassenger, final boolean returnBack) {
         if (tapsDriver <= 0 && tapsPassenger <= 0) return;
 
@@ -206,6 +217,76 @@ public class SeatAccessibilityService extends AccessibilityService {
         } else {
             executeSeatTaps(isVent, zone, tapsDriver, tapsPassenger, returnBack);
         }
+    }
+
+    private void ensureSeatsTabAndTapRear(final boolean isLeft, final int taps, final boolean returnBack, final int attempt) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) {
+            if (attempt < 3) {
+                handler.postDelayed(() -> ensureSeatsTabAndTapRear(isLeft, taps, returnBack, attempt + 1), 350L);
+            } else {
+                lastActionLog = "Окно сидений не открылось для заднего ряда";
+            }
+            return;
+        }
+
+        captureTreeDump(root, root.getPackageName() != null ? root.getPackageName().toString() : "climate");
+
+        if (findRearSeatNode(root, isLeft) != null) {
+            executeRearSeatTaps(isLeft, taps, returnBack);
+            return;
+        }
+
+        boolean clickedTab = clickNodeByKeywords(root, new String[]{"Сиденья", "Сиденье", "Seats", "Seat"});
+        if (clickedTab) {
+            lastActionLog = "Открыта вкладка Сиденья (задний ряд)";
+            handler.postDelayed(() -> executeRearSeatTaps(isLeft, taps, returnBack), 450L);
+        } else if (attempt == 0) {
+            tapSeatsTabByRatio(() -> handler.postDelayed(() -> executeRearSeatTaps(isLeft, taps, returnBack), 420L));
+        } else {
+            executeRearSeatTaps(isLeft, taps, returnBack);
+        }
+    }
+
+    private void executeRearSeatTaps(final boolean isLeft, final int taps, final boolean returnBack) {
+        long delay = 0L;
+        for (int i = 0; i < taps; i++) {
+            handler.postDelayed(() -> {
+                AccessibilityNodeInfo root = getRootInActiveWindow();
+                if (root != null) {
+                    AccessibilityNodeInfo target = findRearSeatNode(root, isLeft);
+                    if (target != null && clickSelfOrParent(target)) {
+                        lastActionLog = "Подогрев зад.: " + (isLeft ? "Левое" : "Правое");
+                        return;
+                    }
+                }
+                lastActionLog = "Кнопка заднего ряда не найдена в окне климата";
+            }, delay);
+            delay += 280L;
+        }
+        if (returnBack) {
+            handler.postDelayed(() -> performGlobalAction(GLOBAL_ACTION_BACK), delay + 320L);
+        }
+    }
+
+    private AccessibilityNodeInfo findRearSeatNode(AccessibilityNodeInfo node, boolean isLeft) {
+        if (node == null) return null;
+        String idLow = node.getViewIdResourceName() != null ? node.getViewIdResourceName().toLowerCase() : "";
+        String tLow = node.getText() != null ? node.getText().toString().toLowerCase() : "";
+        String dLow = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase() : "";
+        if (isLeft && (idLow.contains("ll_left_rear_heat") || idLow.contains("left_rear")
+                || tLow.contains("заднее лев") || dLow.contains("заднее лев"))) {
+            return node;
+        }
+        if (!isLeft && (idLow.contains("ll_right_rear_heat") || idLow.contains("right_rear")
+                || tLow.contains("заднее прав") || dLow.contains("заднее прав"))) {
+            return node;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo found = findRearSeatNode(node.getChild(i), isLeft);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     private void executeSeatTaps(final boolean isVent, final int zone, final int tapsDriver, final int tapsPassenger, final boolean returnBack) {
@@ -336,15 +417,16 @@ public class SeatAccessibilityService extends AccessibilityService {
         String dLow = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase() : "";
         String idLow = node.getViewIdResourceName() != null ? node.getViewIdResourceName().toLowerCase() : "";
 
+        boolean isRear = idLow.contains("rear") || tLow.contains("зад") || dLow.contains("зад");
         boolean match;
         if (isVent) {
-            match = tLow.contains("вентил") || dLow.contains("вентил")
+            match = !isRear && (tLow.contains("вентил") || dLow.contains("вентил")
                     || tLow.contains("vent") || dLow.contains("vent")
-                    || idLow.contains("vent") || idLow.contains("cool");
+                    || idLow.contains("vent") || idLow.contains("cool"));
         } else {
-            match = tLow.contains("подогрев") || dLow.contains("подогрев")
+            match = !isRear && (tLow.contains("подогрев") || dLow.contains("подогрев")
                     || tLow.contains("heat") || dLow.contains("heat")
-                    || idLow.contains("seat_heat") || idLow.contains("seatheat") || idLow.contains("warm");
+                    || idLow.contains("seat_heat") || idLow.contains("seatheat") || idLow.contains("warm"));
         }
 
         if (match) {

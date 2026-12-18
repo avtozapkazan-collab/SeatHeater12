@@ -43,6 +43,18 @@ public class FloatingSeatService extends Service {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable autoOffRunnable;
+    private final Runnable passengerPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            SharedPreferences prefs = getSharedPreferences("seat_prefs", MODE_PRIVATE);
+            if (prefs.getBoolean("auto_start", false)
+                    && !currentState.passengerAutoHeatTriggered
+                    && climateController != null) {
+                climateController.refreshPassengerSensorsOnly();
+            }
+            handler.postDelayed(this, 2500L);
+        }
+    };
 
     private final ChanganClimateController.Listener climateListener = state -> {
         currentState = state;
@@ -63,17 +75,24 @@ public class FloatingSeatService extends Service {
         } catch (Throwable ignored) {
         }
         ensureOverlayState();
+        startPassengerPolling();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         boolean fromBoot = intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
         ensureOverlayState();
+        startPassengerPolling();
         if (fromBoot) {
             scheduleBootAutoStart();
         }
         updateFloatingBadge();
         return START_STICKY;
+    }
+
+    private void startPassengerPolling() {
+        handler.removeCallbacks(passengerPollRunnable);
+        handler.postDelayed(passengerPollRunnable, 2500L);
     }
 
     private void ensureOverlayState() {
@@ -400,6 +419,7 @@ public class FloatingSeatService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        handler.removeCallbacks(passengerPollRunnable);
         handler.removeCallbacksAndMessages(null);
         if (climateController != null) {
             climateController.release(climateListener);

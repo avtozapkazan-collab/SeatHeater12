@@ -34,8 +34,10 @@ import androidx.appcompat.app.AppCompatActivity;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class MainActivity extends AppCompatActivity {
@@ -61,11 +63,12 @@ public class MainActivity extends AppCompatActivity {
     private Button btnFrontDefrost, btnRearDefrost, btnMaxDefrost, btnFrontWindshieldHeat, btnIonizer, btnAutoDefog;
     private Button btnRearLeft0, btnRearLeft1, btnRearLeft2;
     private Button btnRearRight0, btnRearRight1, btnRearRight2;
-    private Button btnCheckUpdate, btnChangelog, btnCleanLauncher;
+    private Button btnCheckUpdate, btnChangelog, btnCleanLauncher, btnPassengerDiag;
 
     private ChanganClimateController climateController;
     private ClimateState currentState = new ClimateState();
     private SharedPreferences prefs;
+    private Map<String, ChanganClimateController.HalPropertySnapshot> baselineHalSnapshot = null;
 
     private final Handler timerHandler = new Handler(Looper.getMainLooper());
     private Runnable turnOffRunnable;
@@ -99,6 +102,18 @@ public class MainActivity extends AppCompatActivity {
             if (order[i] == target) tgtIdx = i;
         }
         return (tgtIdx - curIdx + 4) % 4;
+    }
+
+    public static int computeRearTaps(int current, int target) {
+        if (current == target) return 0;
+        int[] order = {0, 2, 1};
+        int curIdx = 0;
+        int tgtIdx = 0;
+        for (int i = 0; i < order.length; i++) {
+            if (order[i] == current) curIdx = i;
+            if (order[i] == target) tgtIdx = i;
+        }
+        return (tgtIdx - curIdx + 3) % 3;
     }
 
     @Override
@@ -279,6 +294,7 @@ public class MainActivity extends AppCompatActivity {
         btnCheckUpdate = findViewById(R.id.btnCheckUpdate);
         btnChangelog = findViewById(R.id.btnChangelog);
         btnCleanLauncher = findViewById(R.id.btnCleanLauncher);
+        btnPassengerDiag = findViewById(R.id.btnPassengerDiag);
 
         attachSeekBarTouchHelper(sbFanSpeed);
         attachSeekBarTouchHelper(sbDriver);
@@ -739,6 +755,12 @@ public class MainActivity extends AppCompatActivity {
         if (btnChangelog != null) {
             btnChangelog.setOnClickListener(v -> AppChangelog.showDialog(this, false));
         }
+        if (btnPassengerDiag != null) {
+            btnPassengerDiag.setOnClickListener(v -> showPassengerSensorDiagDialog());
+        }
+        if (tvPassengerOccupancy != null) {
+            tvPassengerOccupancy.setOnClickListener(v -> showPassengerSensorDiagDialog());
+        }
     }
 
     private void bindRearSeatButtons(boolean isLeft, Button b0, Button b1, Button b2) {
@@ -751,12 +773,20 @@ public class MainActivity extends AppCompatActivity {
         int clamped = Math.max(0, Math.min(2, level));
         int areaId = isLeft ? ChanganVehicleProperties.AREA_REAR_LEFT : ChanganVehicleProperties.AREA_REAR_RIGHT;
         String prefKey = isLeft ? "rear_left_level" : "rear_right_level";
-        prefs.edit().putInt(prefKey, clamped).apply();
         if (isCarServiceBlocked()) {
-            Toast.makeText(this, "Задние сиденья недоступны без прав CarService", Toast.LENGTH_SHORT).show();
+            int cur = prefs.getInt(prefKey, 0);
+            int taps = computeRearTaps(cur, clamped);
+            if (!dispatchFallbackRearSeat(isLeft, taps)) {
+                return;
+            }
+            prefs.edit().putInt(prefKey, clamped).apply();
             renderClimateState(currentState);
+            if (clamped > 0) {
+                scheduleAutoOff();
+            }
             return;
         }
+        prefs.edit().putInt(prefKey, clamped).apply();
         climateController.setSeatHeat(areaId, clamped);
         if (clamped > 0) {
             scheduleAutoOff();
@@ -866,6 +896,25 @@ public class MainActivity extends AppCompatActivity {
                 svc.triggerSeatHeat(zone, tapsDriver, tapsPassenger, true);
                 tvLastEvent.setText("Дублёр: подогрев сидений -> тапов Д:" + tapsDriver + " П:" + tapsPassenger);
             }
+        }
+        return true;
+    }
+
+    private boolean dispatchFallbackRearSeat(boolean isLeft, int taps) {
+        SeatAccessibilityService svc = SeatAccessibilityService.getInstance();
+        if (svc == null) {
+            tvLastEvent.setText("Дублёр выкл: включите «Спецвозможности» для задних сидений");
+            Toast.makeText(
+                    this,
+                    "Нет прав CarService. Включите «Спецвозможности -> UNI-S Климат (Дублёр)»",
+                    Toast.LENGTH_LONG
+            ).show();
+            renderClimateState(currentState);
+            return false;
+        }
+        if (taps > 0) {
+            svc.triggerRearSeatHeat(isLeft, taps, true);
+            tvLastEvent.setText("Дублёр: заднее " + (isLeft ? "левое" : "правое") + " -> тапов: " + taps);
         }
         return true;
     }
@@ -987,9 +1036,13 @@ public class MainActivity extends AppCompatActivity {
                 ));
             }
             if (tvBoardVoltageRaw != null) {
-                tvBoardVoltageRaw.setText(state.boardVoltageRaw != null
-                        ? "raw: " + state.boardVoltageRaw
-                        : "raw: --");
+                if (state.boardVoltage != null && state.boardVoltageRaw != null) {
+                    tvBoardVoltageRaw.setText("raw: " + state.boardVoltageRaw);
+                } else if (state.boardVoltageDiag != null && !state.boardVoltageDiag.isEmpty()) {
+                    tvBoardVoltageRaw.setText(state.boardVoltageDiag);
+                } else {
+                    tvBoardVoltageRaw.setText("raw: --");
+                }
             }
 
             tvAirQuality.setText("Мотор: "
@@ -1000,23 +1053,23 @@ public class MainActivity extends AppCompatActivity {
                     + ChanganVehicleProperties.formatAirQuality(state.airQualityOut));
 
             if (tvPassengerOccupancy != null) {
-                String occStr;
-                if (state.frontPassengerOccupancy == null) {
-                    occStr = "--";
-                } else if (state.frontPassengerOccupancy == 1) {
-                    occStr = "1 (пассажир)";
+                String diagText = state.passengerSensorDiag;
+                if (diagText == null || diagText.isEmpty()) {
+                    String occStr = state.frontPassengerOccupancy == null
+                            ? "--"
+                            : (state.frontPassengerOccupancy == 1 ? "1 (пассажир)" : state.frontPassengerOccupancy + " (свободно)");
+                    diagText = "557855997: " + occStr;
+                }
+                tvPassengerOccupancy.setText("Датчик пассажира: " + diagText);
+                int colorHex;
+                if (state.passengerAutoHeatTriggered || state.passengerTriggerMatched) {
+                    colorHex = Color.parseColor("#7AE0C4");
+                } else if (diagText.contains("СТОП") || diagText.contains("нет в HAL") || diagText.contains("нет прав")) {
+                    colorHex = Color.parseColor("#FFB74D");
                 } else {
-                    occStr = "0 (свободно)";
+                    colorHex = Color.parseColor("#8C93A2");
                 }
-                if (state.passengerAutoHeatTriggered) {
-                    occStr += " · автоподогрев сработал";
-                }
-                tvPassengerOccupancy.setText("Датчик присутствия переднего пассажира (557855997): " + occStr);
-                tvPassengerOccupancy.setTextColor(Color.parseColor(
-                        state.frontPassengerOccupancy != null && state.frontPassengerOccupancy == 1
-                                ? "#7AE0C4"
-                                : "#8C93A2"
-                ));
+                tvPassengerOccupancy.setTextColor(colorHex);
             }
 
             if (!handledPassengerAutoOff && state.passengerAutoHeatTriggered) {
@@ -1095,8 +1148,12 @@ public class MainActivity extends AppCompatActivity {
 
     private void initSavedSettings() {
         swAutoStart.setChecked(prefs.getBoolean("auto_start", false));
-        swAutoStart.setOnCheckedChangeListener((buttonView, isChecked) ->
-                prefs.edit().putBoolean("auto_start", isChecked).apply());
+        swAutoStart.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean("auto_start", isChecked).apply();
+            if (climateController != null) {
+                climateController.reevaluatePassengerAutoHeat();
+            }
+        });
 
         int threshold = prefs.getInt("temp_threshold", 5);
         int thresholdProgress = Math.max(0, Math.min(50, threshold + 30));
@@ -1108,6 +1165,9 @@ public class MainActivity extends AppCompatActivity {
                 int t = progress - 30;
                 updateThresholdLabel(t);
                 prefs.edit().putInt("temp_threshold", t).apply();
+                if (fromUser && climateController != null) {
+                    climateController.reevaluatePassengerAutoHeat();
+                }
             }
 
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
@@ -1123,6 +1183,9 @@ public class MainActivity extends AppCompatActivity {
                 int lvl = Math.max(1, Math.min(3, progress + 1));
                 updateAutoLevelLabel(lvl);
                 prefs.edit().putInt("auto_start_level", lvl).apply();
+                if (fromUser && climateController != null) {
+                    climateController.reevaluatePassengerAutoHeat();
+                }
             }
 
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
@@ -1551,6 +1614,212 @@ public class MainActivity extends AppCompatActivity {
             if (new File(p).exists()) return true;
         }
         return false;
+    }
+
+    private void showPassengerSensorDiagDialog() {
+        if (climateController == null) {
+            Toast.makeText(this, "Контроллер климата не инициализирован", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        climateController.refreshPassengerSensorsOnly();
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.parseColor("#11141C"));
+        root.setPadding(24, 18, 24, 18);
+
+        TextView tvSummary = new TextView(this);
+        tvSummary.setTextColor(Color.parseColor("#D0D5DF"));
+        tvSummary.setTextSize(12.5f);
+        tvSummary.setTypeface(Typeface.MONOSPACE);
+        tvSummary.setText(climateController.getPassengerDiagnosticsSummary());
+        root.addView(tvSummary);
+
+        TextView tvHint = new TextView(this);
+        tvHint.setPadding(0, 14, 0, 10);
+        tvHint.setTextColor(Color.parseColor("#9AA0AC"));
+        tvHint.setTextSize(12f);
+        tvHint.setText("Если 557855997 не поддерживается прошивкой, используйте 2-шаговый сканер изменений HAL, чтобы найти реальный датчик присутствия или ремня:");
+        root.addView(tvHint);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button btnStep1 = new Button(this);
+        btnStep1.setText("1. Пустое кресло");
+        btnStep1.setTextSize(12f);
+        btnStep1.setTextColor(Color.WHITE);
+        btnStep1.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#232732")));
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp1.setMarginEnd(8);
+        btnStep1.setLayoutParams(lp1);
+
+        Button btnStep2 = new Button(this);
+        btnStep2.setText("2. Найти изменения");
+        btnStep2.setTextSize(12f);
+        btnStep2.setTextColor(Color.parseColor("#15171D"));
+        btnStep2.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#7AE0C4")));
+        btnStep2.setEnabled(baselineHalSnapshot != null && !baselineHalSnapshot.isEmpty());
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp2.setMarginStart(8);
+        btnStep2.setLayoutParams(lp2);
+
+        btnRow.addView(btnStep1);
+        btnRow.addView(btnStep2);
+        root.addView(btnRow);
+
+        TextView tvScanResult = new TextView(this);
+        tvScanResult.setPadding(0, 14, 0, 8);
+        tvScanResult.setTextColor(Color.parseColor("#FFB74D"));
+        tvScanResult.setTextSize(12f);
+        tvScanResult.setTypeface(Typeface.MONOSPACE);
+        if (baselineHalSnapshot != null && !baselineHalSnapshot.isEmpty()) {
+            tvScanResult.setText("Снимок 1 сохранён (" + baselineHalSnapshot.size()
+                    + " свойств). Сядьте на сиденье пассажира / застегните ремень и нажмите «2. Найти изменения».");
+        } else {
+            tvScanResult.setText("Освободите переднее пассажирское сиденье (и отстегните ремень), затем нажмите «1. Пустое кресло».");
+        }
+        root.addView(tvScanResult);
+
+        LinearLayout diffActionsContainer = new LinearLayout(this);
+        diffActionsContainer.setOrientation(LinearLayout.VERTICAL);
+        root.addView(diffActionsContainer);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(root);
+
+        final StringBuilder lastReport = new StringBuilder(tvSummary.getText());
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Диагностика датчика пассажира")
+                .setView(sv)
+                .setPositiveButton("Копировать", (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("PassengerSensorDiag", lastReport.toString()));
+                        Toast.makeText(this, "Отчёт диагностики скопирован", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Закрыть", null);
+
+        if (climateController.isCustomPassengerSensorActive()) {
+            builder.setNeutralButton("Сброс на 557855997", (d, w) -> {
+                climateController.setCustomPassengerSensor(0, 0, 1);
+                Toast.makeText(this, "Возвращён стандартный датчик 557855997", Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        AlertDialog dialog = builder.create();
+
+        btnStep1.setOnClickListener(v -> {
+            btnStep1.setEnabled(false);
+            tvScanResult.setText("Снимаем полный срез CarPropertyManager...");
+            diffActionsContainer.removeAllViews();
+            climateController.captureHalSnapshot((entries, error) -> {
+                btnStep1.setEnabled(true);
+                tvSummary.setText(climateController.getPassengerDiagnosticsSummary());
+                if (error != null) {
+                    tvScanResult.setText("Ошибка сканера: " + error);
+                    lastReport.setLength(0);
+                    lastReport.append(tvSummary.getText()).append("\n\n").append(tvScanResult.getText());
+                    return;
+                }
+                Map<String, ChanganClimateController.HalPropertySnapshot> map = new LinkedHashMap<>();
+                for (ChanganClimateController.HalPropertySnapshot s : entries) {
+                    map.put(s.key(), s);
+                }
+                baselineHalSnapshot = map;
+                btnStep2.setEnabled(true);
+                tvScanResult.setTextColor(Color.parseColor("#7AE0C4"));
+                tvScanResult.setText("Снимок 1 готов: " + map.size()
+                        + " свойств.\nТеперь сядьте на пассажирское сиденье (можно также пристегнуть ремень) и нажмите «2. Найти изменения».");
+                lastReport.setLength(0);
+                lastReport.append(tvSummary.getText()).append("\n\n").append(tvScanResult.getText());
+            });
+        });
+
+        btnStep2.setOnClickListener(v -> {
+            if (baselineHalSnapshot == null || baselineHalSnapshot.isEmpty()) {
+                Toast.makeText(this, "Сначала выполните шаг 1 (пустое кресло)", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            btnStep2.setEnabled(false);
+            tvScanResult.setText("Сравниваем текущие свойства HAL со снимком 1...");
+            diffActionsContainer.removeAllViews();
+            climateController.captureHalSnapshot((entries, error) -> {
+                btnStep2.setEnabled(true);
+                climateController.refreshPassengerSensorsOnly();
+                tvSummary.setText(climateController.getPassengerDiagnosticsSummary());
+                if (error != null) {
+                    tvScanResult.setTextColor(Color.parseColor("#FF7043"));
+                    tvScanResult.setText("Ошибка сканера: " + error);
+                    return;
+                }
+                StringBuilder diffSb = new StringBuilder();
+                int changesCount = 0;
+                for (ChanganClimateController.HalPropertySnapshot cur : entries) {
+                    ChanganClimateController.HalPropertySnapshot prev = baselineHalSnapshot.get(cur.key());
+                    String prevVal = prev != null ? prev.valueStr : "нет";
+                    boolean changed = prev == null || !prevVal.equals(cur.valueStr) || prev.status != cur.status;
+                    if (!changed) continue;
+
+                    changesCount++;
+                    String propHex = ChanganVehicleProperties.hex(cur.propId);
+                    long propUnsigned = cur.propId & 0xFFFFFFFFL;
+                    diffSb.append(propHex).append(" (").append(propUnsigned).append(")")
+                            .append(" Area=").append(cur.areaId)
+                            .append(": ").append(prevVal).append(" -> ").append(cur.valueStr)
+                            .append("\n");
+
+                    if (cur.intVal != null) {
+                        Button bindBtn = new Button(this);
+                        bindBtn.setText("Назначить триггером: " + propHex
+                                + " [Area " + cur.areaId + "] = " + cur.intVal);
+                        bindBtn.setTextSize(11.5f);
+                        bindBtn.setTextColor(Color.WHITE);
+                        bindBtn.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#1F473E")));
+                        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT);
+                        blp.topMargin = 6;
+                        bindBtn.setLayoutParams(blp);
+                        bindBtn.setOnClickListener(bv -> {
+                            climateController.setCustomPassengerSensor(cur.propId, cur.areaId, cur.intVal);
+                            Toast.makeText(
+                                    this,
+                                    "Назначен датчик " + propHex + " [Area " + cur.areaId + "] = " + cur.intVal,
+                                    Toast.LENGTH_LONG
+                            ).show();
+                            dialog.dismiss();
+                        });
+                        diffActionsContainer.addView(bindBtn);
+                    }
+                }
+
+                // Всегда показываем кнопки быстрого привязывания для известных замков ремней (0x29403429),
+                // если они видны в текущем снимке
+                StringBuilder buckleSb = new StringBuilder();
+                for (ChanganClimateController.HalPropertySnapshot cur : entries) {
+                    if (cur.propId == ChanganVehicleProperties.BODY_BUCKLE_SWITCH_STATUS && cur.intVal != null) {
+                        buckleSb.append("  [Area ").append(cur.areaId).append("] = ").append(cur.valueStr).append("\n");
+                    }
+                }
+
+                if (changesCount == 0) {
+                    tvScanResult.setTextColor(Color.parseColor("#FFB74D"));
+                    tvScanResult.setText("Изменений между снимком 1 и 2 не обнаружено."
+                            + (buckleSb.length() > 0 ? "\n\nРемни 0x29403429 сейчас:\n" + buckleSb : ""));
+                } else {
+                    tvScanResult.setTextColor(Color.parseColor("#7AE0C4"));
+                    tvScanResult.setText("Найдено изменений: " + changesCount + "\n" + diffSb
+                            + (buckleSb.length() > 0 ? "\nРемни 0x29403429 сейчас:\n" + buckleSb : ""));
+                }
+                lastReport.setLength(0);
+                lastReport.append(tvSummary.getText()).append("\n\n").append(tvScanResult.getText());
+            });
+        });
+
+        dialog.show();
     }
 
     private static boolean runShellCommand(String[] cmd) {

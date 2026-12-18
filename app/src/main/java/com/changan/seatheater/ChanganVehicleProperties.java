@@ -13,7 +13,9 @@ public final class ChanganVehicleProperties {
     public static final int ID_OUTSIDE_AIR_TEMP = 0x11600303; // 291505923 (CarSensorManager / CarHvacManager)
 
     // Системные датчики CarPropertyManager / CarSensorManager
-    public static final int ID_IP_SRS_FRONT_PSG_OCCUPANCY = 557855997; // Датчик присутствия переднего пассажира (Area 0, 0/1)
+    public static final int ID_IP_SRS_FRONT_PSG_OCCUPANCY = 557855997; // Датчик присутствия переднего пассажира (0x214034fd)
+    public static final int BODY_BUCKLE_SWITCH_STATUS = 0x29403429;     // 692073513: статус замков ремней безопасности (Area 0..4)
+    public static final int WARNING_VEH_INDICATE_INFO_NEW = 0x29403431; // 692073521: индикаторы/предупреждения панели (в т.ч. SBR)
     public static final int SENSOR_BODY_BATTERY_U_BATT_INFO = 557845122; // Основной вольтаж АКБ/генератора (Area 0)
     public static final int SENSOR_TYPE_CAR_VOLTAGE_STATUS = 557903971;  // Резервный вольтаж бортовой сети (Area 0)
 
@@ -106,12 +108,14 @@ public final class ChanganVehicleProperties {
             HVAC_ION_GENERATOR_ON,
             HVAC_AUTO_DEFOG_SWITCH,
             ID_IP_SRS_FRONT_PSG_OCCUPANCY,
+            BODY_BUCKLE_SWITCH_STATUS,
             SENSOR_BODY_BATTERY_U_BATT_INFO,
             SENSOR_TYPE_CAR_VOLTAGE_STATUS
     };
 
     public static final int[] EXTRA_CAR_PROPERTY_SENSORS = {
             ID_IP_SRS_FRONT_PSG_OCCUPANCY,
+            BODY_BUCKLE_SWITCH_STATUS,
             SENSOR_BODY_BATTERY_U_BATT_INFO,
             SENSOR_TYPE_CAR_VOLTAGE_STATUS
     };
@@ -178,15 +182,32 @@ public final class ChanganVehicleProperties {
         float volts;
         if (raw > 1000) {
             volts = raw / 1000.0f;
-        } else if (raw > 50) {
+        } else if (raw >= 75) {
             volts = raw / 10.0f;
-        } else {
+        } else if (raw >= 8 && raw <= 32) {
             volts = (float) raw;
+        } else {
+            return null;
         }
-        if (volts < 4.0f || volts > 32.0f) {
+        if (volts < 7.5f || volts > 32.0f) {
             return null;
         }
         return Math.round(volts * 10.0f) / 10.0f;
+    }
+
+    public static Float decodeBoardVoltageForProperty(int propId, int raw) {
+        if (propId == SENSOR_TYPE_CAR_VOLTAGE_STATUS) {
+            // 557903971 (CAR_VOLTAGE_STATUS): малые числа 0..32 являются кодами статуса, а не вольтами
+            if (raw > 1000) {
+                float v = raw / 1000.0f;
+                return (v >= 7.5f && v <= 32.0f) ? Math.round(v * 10.0f) / 10.0f : null;
+            }
+            if (raw >= 75 && raw <= 320) {
+                return Math.round(raw) / 10.0f;
+            }
+            return null;
+        }
+        return decodeBoardVoltage(raw);
     }
 
     public static String formatBoardVoltage(Float volts) {

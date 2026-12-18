@@ -217,6 +217,39 @@
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Глобальные кнопки для сидений -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal"
+            android:weightSum="2">
+
+            <Button
+                android:id="@+id/btnTurnOnAllMax"
+                android:layout_width="0dp"
+                android:layout_height="52dp"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1"
+                android:backgroundTint="#2E7D32"
+                android:text="ВКЛЮЧИТЬ ВСЁ НА МАКСИМУМ"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnTurnOffAll"
+                android:layout_width="0dp"
+                android:layout_height="52dp"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:backgroundTint="#C62828"
+                android:text="ВЫКЛЮЧИТЬ ВСЁ"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
         <!-- Блок управления климат-контролем (зоны, вентилятор, обдув, режимы) -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -1022,39 +1055,6 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Глобальные кнопки для сидений -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:orientation="horizontal"
-            android:weightSum="2">
-
-            <Button
-                android:id="@+id/btnTurnOnAllMax"
-                android:layout_width="0dp"
-                android:layout_height="52dp"
-                android:layout_marginEnd="8dp"
-                android:layout_weight="1"
-                android:backgroundTint="#2E7D32"
-                android:text="ВКЛЮЧИТЬ ВСЁ НА МАКСИМУМ"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-
-            <Button
-                android:id="@+id/btnTurnOffAll"
-                android:layout_width="0dp"
-                android:layout_height="52dp"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:backgroundTint="#C62828"
-                android:text="ВЫКЛЮЧИТЬ ВСЁ"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
         <!-- Настройки автозапуска и виджета -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -1074,14 +1074,36 @@
                 android:thumbTint="#7AE0C4"
                 android:trackTint="#2A2E39" />
 
-            <TextView
-                android:id="@+id/tvPassengerOccupancy"
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Датчик присутствия переднего пассажира (557855997): --"
-                android:textColor="#8C93A2"
-                android:textSize="12sp" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvPassengerOccupancy"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:maxLines="3"
+                    android:text="Датчик присутствия (557855997): --"
+                    android:textColor="#8C93A2"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnPassengerDiag"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginStart="8dp"
+                    android:backgroundTint="#232732"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Скан датчиков"
+                    android:textColor="#7AE0C4"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/tvTempThreshold"

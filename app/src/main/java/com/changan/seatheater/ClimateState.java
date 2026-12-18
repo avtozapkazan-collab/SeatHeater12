@@ -21,12 +21,16 @@ public class ClimateState {
     public Integer airQualityIn = null;
     public Integer airQualityOut = null;
 
-    // Датчик присутствия переднего пассажира (557855997: 0/1) и напряжение сети (557845122 / 557903971)
+    // Датчик присутствия переднего пассажира (557855997: 0/1 или назначенный датчик) и напряжение сети (557845122 / 557903971)
     public Integer frontPassengerOccupancy = null;
     public boolean passengerAutoHeatTriggered = false;
+    public boolean passengerTriggerMatched = false;
+    public String passengerSensorDiag = "";
+    public int[] buckleStatuses = new int[]{-1, -1, -1, -1, -1};
     public Float boardVoltage = null;
     public Integer boardVoltageRaw = null;
     public String boardVoltageSource = "";
+    public String boardVoltageDiag = "";
 
     // Основные режимы климата (1-зонный климат)
     public boolean powerOn = false;
@@ -97,9 +101,13 @@ public class ClimateState {
 
         c.frontPassengerOccupancy = this.frontPassengerOccupancy;
         c.passengerAutoHeatTriggered = this.passengerAutoHeatTriggered;
+        c.passengerTriggerMatched = this.passengerTriggerMatched;
+        c.passengerSensorDiag = this.passengerSensorDiag;
+        c.buckleStatuses = this.buckleStatuses != null ? this.buckleStatuses.clone() : new int[]{-1, -1, -1, -1, -1};
         c.boardVoltage = this.boardVoltage;
         c.boardVoltageRaw = this.boardVoltageRaw;
         c.boardVoltageSource = this.boardVoltageSource;
+        c.boardVoltageDiag = this.boardVoltageDiag;
 
         c.powerOn = this.powerOn;
         c.acOn = this.acOn;
