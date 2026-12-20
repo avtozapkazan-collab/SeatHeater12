@@ -1,0 +1,65 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.changan.seatheater'
+    compileSdk 33
+
+    def ghRunRaw = System.getenv("GITHUB_RUN_NUMBER")
+    def ghRun = (ghRunRaw != null && ghRunRaw.isInteger()) ? ghRunRaw.toInteger() : 0
+    def otaUrlEnv = System.getenv("OTA_URL")
+    def otaUrl = (otaUrlEnv != null && !otaUrlEnv.trim().isEmpty()) ? otaUrlEnv.trim() : "https://mbeast.ru"
+    def projectOtaKeystore = rootProject.file("ota_debug.p12")
+
+    defaultConfig {
+        applicationId "com.wt.airconditioner"
+        minSdk 28
+        targetSdk 29
+        versionCode (ghRun > 0 ? 400 + ghRun : 38)
+        versionName (ghRun > 0 ? "3.8.${ghRun}" : "3.8")
+        buildConfigField "String", "OTA_URL", "\"${otaUrl}\""
+    }
+
+    signingConfigs {
+        otaPermanent {
+            if (projectOtaKeystore.exists()) {
+                storeFile projectOtaKeystore
+                storeType "PKCS12"
+            } else {
+                // В GitHub Actions сюда заранее импортируется постоянный ota_debug.p12
+                storeFile file("${System.getProperty('user.home')}/.android/debug.keystore")
+            }
+            storePassword "android"
+            keyAlias "androiddebugkey"
+            keyPassword "android"
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.otaPermanent
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.otaPermanent
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    if (file('libs/android.car.jar').exists()) {
+        compileOnly files('libs/android.car.jar')
+    } else {
+        compileOnly project(':car-stubs')
+    }
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+}
